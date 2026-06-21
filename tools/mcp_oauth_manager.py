@@ -11,13 +11,13 @@ instances and coordinates:
   all hit 401 with the same access_token, only one recovery attempt fires;
   the rest await the same result.
 - **Reconnect signalling** for long-lived MCP sessions. The manager itself
-  does not drive reconnection — the `MCPServerTask` in `mcp_tool.py` does —
+  does not drive reconnection �� the `MCPServerTask` in `mcp_tool.py` does ��
   but the manager is the single source of truth that decides when reconnect
   is warranted.
 
 Replaces what used to be scattered across eight call sites in `mcp_oauth.py`,
 `mcp_tool.py`, and `hermes_cli/mcp_config.py`. This module is the ONLY place
-that instantiates the MCP SDK's `OAuthClientProvider` — all other code paths
+that instantiates the MCP SDK's `OAuthClientProvider` �� all other code paths
 go through `get_manager()`.
 
 Design reference:
@@ -77,7 +77,7 @@ class _ProviderEntry:
 
 
 # ---------------------------------------------------------------------------
-# HermesMCPOAuthProvider — OAuthClientProvider subclass with disk-watch
+# HermesMCPOAuthProvider �� OAuthClientProvider subclass with disk-watch
 # ---------------------------------------------------------------------------
 
 
@@ -89,7 +89,7 @@ def _make_hermes_provider_class() -> Optional[type]:
     """
     try:
         from mcp.client.auth.oauth2 import OAuthClientProvider
-    except ImportError:  # pragma: no cover — SDK required in CI
+    except ImportError:  # pragma: no cover �� SDK required in CI
         return None
 
     class HermesMCPOAuthProvider(OAuthClientProvider):
@@ -119,7 +119,7 @@ def _make_hermes_provider_class() -> Optional[type]:
             SDK's ``_refresh_token`` can build the correct token_endpoint
             URL on the preemptive-refresh path. Without this, the SDK
             falls back to ``{mcp_server_url}/token`` (wrong for providers
-            whose AS is a different origin — BetterStack's MCP lives at
+            whose AS is a different origin �� BetterStack's MCP lives at
             ``https://mcp.betterstack.com`` but its token endpoint is at
             ``https://betterstack.com/oauth/token``), the refresh 404s, and
             we drop through to full browser reauth.
@@ -172,7 +172,7 @@ def _make_hermes_provider_class() -> Optional[type]:
             # Pre-flight OAuth AS discovery so ``_refresh_token`` has a
             # correct ``token_endpoint`` before the first refresh attempt.
             # Only runs when we have tokens on cold-load but no cached
-            # metadata — i.e. the exact scenario where the SDK's built-in
+            # metadata �� i.e. the exact scenario where the SDK's built-in
             # 401-branch discovery hasn't had a chance to run yet.
             if (
                 tokens is not None
@@ -180,7 +180,7 @@ def _make_hermes_provider_class() -> Optional[type]:
             ):
                 try:
                     await self._prefetch_oauth_metadata()
-                except Exception as exc:  # pragma: no cover — defensive
+                except Exception as exc:  # pragma: no cover �� defensive
                     # Non-fatal: if discovery fails, the SDK's normal 401-
                     # branch discovery will run on the next request.
                     logger.debug(
@@ -292,7 +292,7 @@ def _make_hermes_provider_class() -> Optional[type]:
             **OPTION A FIX**: Adds ``Accept: application/json`` header to ensure
             OAuth providers return JSON responses instead of form-encoded.
             GitHub's token endpoint defaults to form-encoded unless this header
-            is present (RFC 6749 §5.1 allows both formats).
+            is present (RFC 6749 ��5.1 allows both formats).
 
             References:
                 - Issue #44592: OAuth token exchange fails when server returns
@@ -388,7 +388,7 @@ def _make_hermes_provider_class() -> Optional[type]:
             References:
                 - Issue #44592: OAuth token exchange fails when server returns
                   application/x-www-form-urlencoded
-                - RFC 6749 §5.1: Access Token Response (allows both formats)
+                - RFC 6749 ��5.1: Access Token Response (allows both formats)
             """
             from urllib.parse import parse_qs
             from mcp.client.auth.exceptions import OAuthTokenError
@@ -471,13 +471,13 @@ def _make_hermes_provider_class() -> Optional[type]:
 
         async def async_auth_flow(self, request):  # type: ignore[override]
             # Pre-flow hook: ask the manager to refresh from disk if needed.
-            # Any failure here is non-fatal — we just log and proceed with
+            # Any failure here is non-fatal �� we just log and proceed with
             # whatever state the SDK already has.
             try:
                 await get_manager().invalidate_if_disk_changed(
                     self._hermes_server_name
                 )
-            except Exception as exc:  # pragma: no cover — defensive
+            except Exception as exc:  # pragma: no cover �� defensive
                 logger.debug(
                     "MCP OAuth '%s': pre-flow disk-watch failed (non-fatal): %s",
                     self._hermes_server_name, exc,
@@ -593,6 +593,7 @@ class MCPOAuthManager:
         # Local imports avoid circular deps at module import time.
         from tools.mcp_oauth import (
             HermesTokenStorage,
+            OAuthNonInteractiveError,
             _OAUTH_AVAILABLE,
             _build_client_metadata,
             _configure_callback_port,
@@ -609,11 +610,12 @@ class MCPOAuthManager:
         storage = HermesTokenStorage(server_name)
 
         if not _is_interactive() and not storage.has_cached_tokens():
-            logger.warning(
-                "MCP OAuth for '%s': non-interactive environment and no "
-                "cached tokens found. Run interactively first to complete "
-                "initial authorization.",
-                server_name,
+            raise OAuthNonInteractiveError(
+                "MCP OAuth for "
+                f"'{server_name}': non-interactive environment and no "
+                "cached tokens found. Run `hermes mcp login "
+                f"{server_name}` interactively first to complete initial "
+                "authorization."
             )
 
         _configure_callback_port(cfg)
@@ -696,9 +698,9 @@ class MCPOAuthManager:
         """Handle a 401 from a tool call, deduplicated across concurrent callers.
 
         Returns:
-            True  if a (possibly new) access token is now available — caller
+            True  if a (possibly new) access token is now available �� caller
                   should trigger a reconnect and retry the operation.
-            False if no recovery path exists — caller should surface a
+            False if no recovery path exists �� caller should surface a
                   ``needs_reauth`` error to the model so it stops hallucinating
                   manual refresh attempts.
 
@@ -730,7 +732,7 @@ class MCPOAuthManager:
                                 pending.set_result(True)
                             return
 
-                        # Step 2: No disk change — if the SDK can refresh
+                        # Step 2: No disk change �� if the SDK can refresh
                         # in-place, let the caller retry. The SDK's httpx.Auth
                         # flow will issue the refresh on the next request.
                         provider = entry.provider
@@ -745,7 +747,7 @@ class MCPOAuthManager:
                                     can_refresh = False
                         if not pending.done():
                             pending.set_result(can_refresh)
-                    except Exception as exc:  # pragma: no cover — defensive
+                    except Exception as exc:  # pragma: no cover �� defensive
                         logger.warning(
                             "MCP OAuth '%s': 401 handler failed: %s",
                             server_name, exc,
@@ -759,7 +761,7 @@ class MCPOAuthManager:
 
         try:
             return await pending
-        except Exception as exc:  # pragma: no cover — defensive
+        except Exception as exc:  # pragma: no cover �� defensive
             logger.warning(
                 "MCP OAuth '%s': awaiting 401 handler failed: %s",
                 server_name, exc,
@@ -790,3 +792,4 @@ def reset_manager_for_tests() -> None:
     global _MANAGER
     with _MANAGER_LOCK:
         _MANAGER = None
+
