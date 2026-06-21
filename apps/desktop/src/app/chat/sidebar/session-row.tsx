@@ -203,7 +203,12 @@ export function SidebarSessionRow({
               />
             </Tip>
           ) : null}
-          <span className="min-w-0 flex-1 truncate text-[0.8125rem] font-normal text-(--ui-text-secondary) group-hover:text-foreground group-data-[working=true]:text-foreground/90">
+          <span
+            className={cn(
+              'min-w-0 flex-1 truncate text-[0.8125rem] font-normal text-(--ui-sidebar-session-foreground) group-hover:text-sidebar-foreground group-data-[working=true]:text-sidebar-foreground',
+              isSelected && 'text-sidebar-foreground'
+            )}
+          >
             {title}
           </span>
         </button>
