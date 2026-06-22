@@ -205,3 +205,53 @@ class TestConfigIssueDataclass:
         a = ConfigIssue("error", "msg", "hint")
         b = ConfigIssue("error", "msg", "hint")
         assert a == b
+
+
+class TestMemoryEnabledTrap:
+    """memory.memory_enabled: false does not disable the plugin (#32624)."""
+
+    def test_disabled_with_provider_warns(self):
+        """The exact trap: memory_enabled: false + provider set."""
+        issues = validate_config_structure({
+            "memory": {
+                "memory_enabled": False,
+                "provider": "openviking",
+            },
+        })
+        warnings = [i for i in issues if i.severity == "warning"]
+        assert any("does NOT disable" in i.message for i in warnings), (
+            "Should warn that memory_enabled: false doesn't disable the plugin"
+        )
+        # Hint should point to the actual fix
+        assert any("memory.provider: ''" in i.hint for i in warnings)
+
+    def test_enabled_with_provider_no_warning(self):
+        """Normal config: memory enabled with a provider should not warn."""
+        issues = validate_config_structure({
+            "memory": {
+                "memory_enabled": True,
+                "provider": "openviking",
+            },
+        })
+        assert not any("does NOT disable" in i.message for i in issues)
+
+    def test_disabled_without_provider_no_warning(self):
+        """Correct way to fully disable: no provider + memory_enabled: false."""
+        issues = validate_config_structure({
+            "memory": {
+                "memory_enabled": False,
+                "provider": "",
+            },
+        })
+        assert not any("does NOT disable" in i.message for i in issues)
+
+    def test_default_config_no_warning(self):
+        """The built-in default config (memory enabled, no provider) is clean."""
+        issues = validate_config_structure({
+            "memory": {
+                "memory_enabled": True,
+                "user_profile_enabled": True,
+                "provider": "",
+            },
+        })
+        assert not any("does NOT disable" in i.message for i in issues)
