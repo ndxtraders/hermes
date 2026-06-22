@@ -236,11 +236,32 @@ function upsertResolvedSession(session: SessionInfo, storedSessionId: string) {
   ])
 }
 
-async function resolveStoredSession(storedSessionId: string): Promise<SessionInfo | undefined> {
-  const cached = $sessions.get().find(session => sessionMatchesStoredId(session, storedSessionId))
+async function resolveStoredSession(storedSessionId: string, profileHint?: null | string): Promise<SessionInfo | undefined> {
+  const hint = profileHint ? normalizeProfileKey(profileHint) : null
+
+  const cached = $sessions.get().find(session => {
+    if (!sessionMatchesStoredId(session, storedSessionId)) {
+      return false
+    }
+
+    return !hint || normalizeProfileKey(session.profile) === hint
+  })
 
   if (cached) {
     return cached
+  }
+
+  if (hint) {
+    try {
+      const session = await getSession(storedSessionId, hint)
+
+      upsertResolvedSession(session, storedSessionId)
+
+      return session
+    } catch {
+      // Explicit route/sidebar profile was stale or unreachable; keep the legacy
+      // active/other-profile probe below as a best-effort fallback.
+    }
   }
 
   // Direct by-id on the live backend — one row lookup, no list scan. Covers
@@ -562,7 +583,7 @@ export function useSessionActions({
   }, [navigate, selectedStoredSessionId])
 
   const resumeSession = useCallback(
-    async (storedSessionId: string, replaceRoute = false) => {
+    async (storedSessionId: string, replaceRoute = false, profileHint?: null | string) => {
       const requestId = resumeRequestRef.current + 1
       resumeRequestRef.current = requestId
 
@@ -603,8 +624,13 @@ export function useSessionActions({
       // gateway call (no-op when it's already on that profile / single-profile).
       // resolveStoredSession finds the row by id (cheap), so an uncached pasted
       // id loads as fast as a sidebar click instead of hanging on a list scan.
-      const storedForProfile = await resolveStoredSession(storedSessionId)
+      const storedForProfile = await resolveStoredSession(storedSessionId, profileHint)
+
       const sessionProfile = storedForProfile?.profile
+        ? normalizeProfileKey(storedForProfile.profile)
+        : profileHint
+          ? normalizeProfileKey(profileHint)
+          : undefined
 
       if (resumeRequestRef.current !== requestId) {
         return
@@ -616,7 +642,11 @@ export function useSessionActions({
       const cachedState = cachedRuntimeId && sessionStateByRuntimeIdRef.current.get(cachedRuntimeId)
 
       if (cachedRuntimeId && cachedState) {
-        const stored = $sessions.get().find(session => session.id === storedSessionId)
+        const stored = $sessions.get().find(
+          session =>
+            sessionMatchesStoredId(session, storedSessionId) &&
+            (!sessionProfile || normalizeProfileKey(session.profile) === sessionProfile)
+        )
 
         const cachedViewState =
           !cachedState.model && stored?.model != null
@@ -709,6 +739,7 @@ export function useSessionActions({
           ...(watchWindow ? { lazy: true } : {}),
           ...(sessionProfile ? { profile: sessionProfile } : {})
         })
+
         // The rejection is consumed by the `await` below; this guard only
         // keeps it from surfacing as unhandled while the prefetch settles.
         resumePromise.catch(() => undefined)

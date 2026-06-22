@@ -3,7 +3,7 @@ import type { MutableRefObject } from 'react'
 import { useEffect } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { getSessionMessages } from '@/hermes'
+import { getSession, getSessionMessages } from '@/hermes'
 import { $activeGatewayProfile, $newChatProfile } from '@/store/profile'
 import { $currentCwd, $messages, $resumeFailedSessionId, setMessages, setResumeFailedSessionId } from '@/store/session'
 
@@ -14,6 +14,7 @@ import { useSessionActions } from './use-session-actions'
 vi.mock('@/hermes', async importOriginal => ({
   ...(await importOriginal<Record<string, unknown>>()),
   deleteSession: vi.fn(),
+  getSession: vi.fn(),
   getSessionMessages: vi.fn(),
   listAllProfileSessions: vi.fn(),
   setApiRequestProfile: vi.fn(),
@@ -84,6 +85,8 @@ describe('createBackendSessionForSend profile routing', () => {
     cleanup()
     $newChatProfile.set(null)
     $activeGatewayProfile.set('default')
+    vi.mocked(getSession).mockReset()
+    vi.mocked(getSessionMessages).mockReset()
     vi.restoreAllMocks()
   })
 
@@ -128,7 +131,7 @@ function ResumeHarness({
   onReady,
   requestGateway
 }: {
-  onReady: (resume: (storedSessionId: string, replaceRoute?: boolean) => Promise<unknown>) => void
+  onReady: (resume: (storedSessionId: string, replaceRoute?: boolean, profileHint?: null | string) => Promise<unknown>) => void
   requestGateway: <T>(method: string, params?: Record<string, unknown>) => Promise<T>
 }) {
   const ref = <T,>(value: T): MutableRefObject<T> => ({ current: value })
@@ -162,17 +165,48 @@ describe('resumeSession failure recovery', () => {
     cleanup()
     setResumeFailedSessionId(null)
     setMessages([])
+    vi.mocked(getSession).mockReset()
+    vi.mocked(getSessionMessages).mockReset()
     vi.restoreAllMocks()
   })
 
   async function runResume(
-    requestGateway: <T>(method: string, params?: Record<string, unknown>) => Promise<T>
+    requestGateway: <T>(method: string, params?: Record<string, unknown>) => Promise<T>,
+    profile?: null | string
   ): Promise<void> {
-    let resume: ((storedSessionId: string, replaceRoute?: boolean) => Promise<unknown>) | null = null
+    const mockedGetSession = vi.mocked(getSession)
+
+    if (!mockedGetSession.getMockImplementation()) {
+      mockedGetSession.mockRejectedValue(new Error('not found'))
+    }
+
+    let resume: ((storedSessionId: string, replaceRoute?: boolean, profileHint?: null | string) => Promise<unknown>) | null = null
     render(<ResumeHarness onReady={r => (resume = r)} requestGateway={requestGateway} />)
     await waitFor(() => expect(resume).not.toBeNull())
-    await resume!('stored-1', true)
+    await resume!('stored-1', true, profile)
   }
+
+  it('routes resume lookups and RPC through an explicit profile hint', async () => {
+    vi.mocked(getSession).mockResolvedValue({ id: 'stored-1', profile: 'ubuntu-server' } as never)
+    vi.mocked(getSessionMessages).mockResolvedValue({ messages: [], session_id: 'stored-1' } as never)
+
+    const requestGateway = vi.fn(async (method: string, params?: Record<string, unknown>) => {
+      if (method === 'session.resume') {
+        return { session_id: 'runtime-1', resumed: params?.session_id, messages: [], info: {} } as never
+      }
+
+      return {} as never
+    })
+
+    await runResume(requestGateway, 'ubuntu-server')
+
+    expect(getSession).toHaveBeenCalledWith('stored-1', 'ubuntu-server')
+    expect(getSessionMessages).toHaveBeenCalledWith('stored-1', 'ubuntu-server')
+    expect(requestGateway).toHaveBeenCalledWith(
+      'session.resume',
+      expect.objectContaining({ profile: 'ubuntu-server', session_id: 'stored-1' })
+    )
+  })
 
   it('arms $resumeFailedSessionId when resume RPC and REST fallback both fail', async () => {
     // session.resume rejects (e.g. timeout against a wedged backend)...
