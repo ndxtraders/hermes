@@ -493,8 +493,9 @@ export default function SkillsPage() {
                         .replace("{s}", activeSkills.length !== 1 ? "s" : "")}
                     </Badge>
                     <Button
-                      size="sm"
+                      size="xs"
                       outlined
+                      className="uppercase"
                       onClick={openCreateEditor}
                       prefix={<Plus />}
                     >
@@ -593,11 +594,11 @@ export default function SkillsPage() {
                               )}
                               <div className="mt-3">
                                 <Button
-                                  size="sm"
+                                  size="xs"
                                   outlined
                                   onClick={() => setConfigToolset(ts)}
-                                  prefix={<Wrench />}
                                 >
+                                  <Wrench className="h-3 w-3 mr-1" />
                                   Configure
                                 </Button>
                               </div>
