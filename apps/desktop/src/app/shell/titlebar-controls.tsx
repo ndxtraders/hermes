@@ -153,6 +153,7 @@ export function TitlebarControls({ leftTools = [], tools = [], onOpenSettings }:
   return (
     <>
       <div
+        data-titlebar-cluster
         aria-label={t.shell.windowControls}
         className="fixed left-(--titlebar-controls-left) top-(--titlebar-controls-top) z-70 flex translate-y-0.5 flex-row items-center gap-x-1 pointer-events-auto select-none [-webkit-app-region:no-drag]"
       >
@@ -173,6 +174,7 @@ export function TitlebarControls({ leftTools = [], tools = [], onOpenSettings }:
       */}
       {visiblePaneTools.length > 0 && (
         <div
+          data-titlebar-cluster
           aria-label={t.shell.paneControls}
           className="fixed top-(--titlebar-controls-top) right-[calc(var(--titlebar-tools-right)+var(--shell-preview-toolbar-gap,0))] z-70 flex flex-row items-center gap-x-1 pointer-events-auto select-none [-webkit-app-region:no-drag]"
         >
@@ -183,6 +185,7 @@ export function TitlebarControls({ leftTools = [], tools = [], onOpenSettings }:
       )}
 
       <div
+        data-titlebar-cluster
         aria-label={t.shell.appControls}
         className="fixed right-(--titlebar-tools-right) top-(--titlebar-controls-top) z-70 flex flex-row items-center justify-end gap-x-1 pointer-events-auto select-none [-webkit-app-region:no-drag]"
       >
@@ -207,6 +210,7 @@ function TitlebarToolButton({ navigate, tool }: { navigate: ReturnType<typeof us
       <Button asChild className={className} size="icon-titlebar" variant="ghost">
         <a
           aria-label={tool.label}
+          data-titlebar-tool={tool.id}
           href={tool.href}
           onPointerDown={event => event.stopPropagation()}
           rel="noreferrer"
@@ -223,6 +227,7 @@ function TitlebarToolButton({ navigate, tool }: { navigate: ReturnType<typeof us
     <Button
       aria-label={tool.label}
       aria-pressed={tool.active ?? undefined}
+      data-titlebar-tool={tool.id}
       className={className}
       disabled={tool.disabled}
       onClick={() => {
