@@ -336,6 +336,10 @@ async def test_group_new_keeps_existing_reset_semantics_when_dm_topic_mode_enabl
     monkeypatch.setattr(
         gateway_run, "_resolve_runtime_agent_kwargs", lambda: {"api_key": "***"}
     )
+    monkeypatch.setattr(
+        "hermes_cli.tips.get_random_tip",
+        lambda: "Use focused prompts for best results.",
+    )
 
     result = await runner._handle_message(_make_group_event("/new", thread_id="555"))
 
