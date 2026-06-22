@@ -91,7 +91,18 @@ _SIDECAR_DIR = Path(__file__).parent / "sidecar"
 _PHOTON_RETRYABLE_PATTERNS = (
     "internal sidecar error",
     "upstream connect error",
+    "upstream unavailable",
+    "connection dropped",
     "reset reason: overflow",
+    "upstream_overflow",
+    "upstream_unavailable",
+)
+_PHOTON_PERMANENT_ERROR_PATTERNS = (
+    "auth_failed",
+    "authentication failed",
+    "invalid credentials",
+    "permission_denied",
+    "permission denied",
 )
 
 # Minimum seconds between typing-indicator calls for the same chat.
@@ -112,9 +123,37 @@ _DEFAULT_MENTION_PATTERNS = [
 # ---------------------------------------------------------------------------
 # Module-level helpers — also used by check_fn / standalone send
 
+class PhotonSidecarError(RuntimeError):
+    """Safe sidecar failure surfaced over the loopback control API."""
+
+    def __init__(
+        self,
+        path: str,
+        status_code: int,
+        error: str,
+        *,
+        code: Optional[str] = None,
+        retryable: bool = False,
+    ) -> None:
+        self.path = path
+        self.status_code = status_code
+        self.code = code
+        self.retryable = retryable
+        label = f" ({code})" if code else ""
+        super().__init__(
+            f"Photon sidecar {path} returned {status_code}{label}: {error}"
+        )
+
 def _coerce_port(value: Any, default: int) -> int:
     try:
         return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _coerce_float(value: Any, default: float) -> float:
+    try:
+        return float(value)
     except (TypeError, ValueError):
         return default
 
@@ -225,6 +264,12 @@ class PhotonAdapter(BasePlatformAdapter):
         self._autostart_sidecar = str(
             os.getenv("PHOTON_SIDECAR_AUTOSTART", "true")
         ).lower() not in ("0", "false", "no")
+        self._sidecar_health_interval = max(
+            0.0,
+            _coerce_float(
+                os.getenv("PHOTON_SIDECAR_HEALTH_INTERVAL_SECONDS"), 30.0
+            ),
+        )
         self._node_bin = os.getenv("PHOTON_NODE_BIN") or shutil.which("node") or "node"
 
         # With markdown on, format_message preserves fences and the sidecar's
@@ -235,6 +280,7 @@ class PhotonAdapter(BasePlatformAdapter):
         self._sidecar_proc: Optional[subprocess.Popen] = None
         self._sidecar_supervisor_task: Optional[asyncio.Task] = None
         self._inbound_task: Optional[asyncio.Task] = None
+        self._sidecar_health_task: Optional[asyncio.Task] = None
         self._inbound_running = False
         self._http_client: Optional["httpx.AsyncClient"] = None
         # Lightweight in-memory dedup. The gRPC stream is at-least-once, so we
@@ -370,6 +416,9 @@ class PhotonAdapter(BasePlatformAdapter):
         self._inbound_task = asyncio.get_event_loop().create_task(
             self._inbound_loop()
         )
+        self._sidecar_health_task = asyncio.get_event_loop().create_task(
+            self._monitor_sidecar_health()
+        )
 
         self._mark_connected()
         logger.info(
@@ -389,6 +438,15 @@ class PhotonAdapter(BasePlatformAdapter):
             except Exception:
                 pass
             self._inbound_task = None
+        if self._sidecar_health_task is not None:
+            self._sidecar_health_task.cancel()
+            try:
+                await self._sidecar_health_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+            self._sidecar_health_task = None
         await self._stop_sidecar()
         if self._http_client is not None:
             try:
@@ -439,6 +497,46 @@ class PhotonAdapter(BasePlatformAdapter):
                 )
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 30.0)
+
+    async def _monitor_sidecar_health(self) -> None:
+        """Promote a degraded upstream Photon stream into gateway reconnect.
+
+        The sidecar can keep its local HTTP server alive while spectrum-ts is
+        repeatedly failing to maintain the upstream message stream. Polling
+        ``/healthz`` keeps that state from being a silent inbound outage.
+        """
+        while self._inbound_running:
+            await asyncio.sleep(self._sidecar_health_interval)
+            if not self._inbound_running:
+                break
+            try:
+                data = await self._sidecar_call("/healthz", {})
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("[photon] sidecar health check failed: %s", exc)
+                continue
+            stream = data.get("stream") if isinstance(data, dict) else None
+            if not isinstance(stream, dict) or stream.get("ok") is not False:
+                continue
+            state = str(stream.get("state") or "unknown")
+            degraded_for_ms = stream.get("degradedForMs")
+            last_issue = str(stream.get("lastIssue") or "unknown stream issue")
+            message = (
+                "Photon upstream stream degraded"
+                f" (state={state}, degradedForMs={degraded_for_ms}): "
+                f"{last_issue}"
+            )
+            self._set_fatal_error(
+                "UPSTREAM_STREAM_DEGRADED",
+                message,
+                retryable=True,
+            )
+            try:
+                await self._notify_fatal_error()
+            except Exception as exc:  # pragma: no cover - defensive
+                logger.warning("[photon] fatal-error notification failed: %s", exc)
+            return
 
     async def _on_inbound_line(self, line: str) -> None:
         try:
@@ -1232,6 +1330,8 @@ class PhotonAdapter(BasePlatformAdapter):
         if not error:
             return False
         lowered = error.lower()
+        if any(pat in lowered for pat in _PHOTON_PERMANENT_ERROR_PATTERNS):
+            return False
         return any(pat in lowered for pat in _PHOTON_RETRYABLE_PATTERNS)
 
     async def _send_with_retry(
@@ -1318,6 +1418,8 @@ class PhotonAdapter(BasePlatformAdapter):
             body["format"] = "markdown"
         try:
             data = await self._sidecar_call("/send", body)
+        except PhotonSidecarError as e:
+            return SendResult(success=False, error=str(e), retryable=e.retryable)
         except Exception as e:
             return SendResult(success=False, error=str(e))
         self._record_sent_message(data.get("messageId"))
@@ -1367,6 +1469,8 @@ class PhotonAdapter(BasePlatformAdapter):
             body["caption"] = caption
         try:
             data = await self._sidecar_call("/send-attachment", body)
+        except PhotonSidecarError as e:
+            return SendResult(success=False, error=str(e), retryable=e.retryable)
         except Exception as e:
             return SendResult(success=False, error=str(e))
         self._record_sent_message(data.get("messageId"))
@@ -1386,6 +1490,18 @@ class PhotonAdapter(BasePlatformAdapter):
         async with httpx.AsyncClient(timeout=30.0) as client:
             resp = await client.post(url, json=body, headers=headers)
         if resp.status_code != 200:
+            try:
+                data = resp.json() or {}
+            except Exception:
+                data = {}
+            if isinstance(data, dict) and data.get("error"):
+                raise PhotonSidecarError(
+                    path,
+                    resp.status_code,
+                    str(data.get("error")),
+                    code=data.get("code"),
+                    retryable=bool(data.get("retryable")),
+                )
             raise RuntimeError(
                 f"Photon sidecar {path} returned {resp.status_code}: {resp.text[:200]}"
             )

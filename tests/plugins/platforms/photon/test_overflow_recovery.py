@@ -12,6 +12,8 @@ dying (issue #50185):
      ``retryable=True`` fatal so the gateway reconnect watcher revives the
      platform — instead of returning silently and leaving ``_inbound_loop``
      spinning against a dead port.
+  4. ``_monitor_sidecar_health`` promotes a degraded upstream stream reported
+     by ``/healthz`` into the same retryable gateway reconnect path.
 
 No Node sidecar is spawned and no ports are bound.
 """
@@ -52,6 +54,18 @@ def test_unrelated_error_not_retryable() -> None:
     # A genuine permanent failure must NOT be retried.
     assert PhotonAdapter._is_retryable_error("400 bad request: invalid spaceId") is False
     assert PhotonAdapter._is_retryable_error(None) is False
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        "Photon sidecar /send returned 500 (auth_failed): photon authentication failed",
+        "IMessageError: Invalid credentials",
+        "PERMISSION_DENIED: [upstream] Authentication failed.",
+    ],
+)
+def test_auth_failures_are_not_retryable(error: str) -> None:
+    assert PhotonAdapter._is_retryable_error(error) is False
 
 
 def test_base_network_patterns_still_match() -> None:
@@ -176,6 +190,58 @@ async def test_unexpected_sidecar_exit_raises_retryable_fatal(
 
 
 @pytest.mark.asyncio
+async def test_sidecar_send_preserves_sidecar_retryable_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter = _make_adapter(monkeypatch)
+
+    async def _fake_call(path: str, payload: Dict[str, Any]) -> Any:
+        from plugins.platforms.photon.adapter import PhotonSidecarError
+
+        raise PhotonSidecarError(
+            path,
+            500,
+            "photon upstream unavailable",
+            code="upstream_unavailable",
+            retryable=True,
+        )
+
+    monkeypatch.setattr(adapter, "_sidecar_call", _fake_call)
+
+    result = await adapter.send("+15551234567", "hello")
+
+    assert result.success is False
+    assert result.retryable is True
+    assert "upstream_unavailable" in (result.error or "")
+
+
+@pytest.mark.asyncio
+async def test_sidecar_send_auth_failure_is_permanent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter = _make_adapter(monkeypatch)
+
+    async def _fake_call(path: str, payload: Dict[str, Any]) -> Any:
+        from plugins.platforms.photon.adapter import PhotonSidecarError
+
+        raise PhotonSidecarError(
+            path,
+            500,
+            "photon authentication failed",
+            code="auth_failed",
+            retryable=False,
+        )
+
+    monkeypatch.setattr(adapter, "_sidecar_call", _fake_call)
+
+    result = await adapter.send("+15551234567", "hello")
+
+    assert result.success is False
+    assert result.retryable is False
+    assert PhotonAdapter._is_retryable_error(result.error) is False
+
+
+@pytest.mark.asyncio
 async def test_clean_shutdown_does_not_raise_fatal(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -195,3 +261,40 @@ async def test_clean_shutdown_does_not_raise_fatal(
 
     assert adapter.has_fatal_error is False
     assert notified == []
+
+
+@pytest.mark.asyncio
+async def test_degraded_stream_health_raises_retryable_fatal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter = _make_adapter(monkeypatch)
+    adapter._inbound_running = True
+    adapter._sidecar_health_interval = 0.0
+
+    async def _fake_call(path: str, payload: Dict[str, Any]) -> Any:
+        assert path == "/healthz"
+        return {
+            "ok": True,
+            "stream": {
+                "ok": False,
+                "state": "degraded",
+                "degradedForMs": 120000,
+                "lastIssue": "[spectrum.stream] stream interrupted; reconnecting",
+            },
+        }
+
+    notified: list[bool] = []
+
+    async def _fake_notify() -> None:
+        notified.append(True)
+
+    monkeypatch.setattr(adapter, "_sidecar_call", _fake_call)
+    monkeypatch.setattr(adapter, "_notify_fatal_error", _fake_notify)
+
+    await adapter._monitor_sidecar_health()
+
+    assert adapter.has_fatal_error is True
+    assert adapter.fatal_error_code == "UPSTREAM_STREAM_DEGRADED"
+    assert adapter.fatal_error_retryable is True
+    assert adapter._running is False
+    assert notified == [True]
