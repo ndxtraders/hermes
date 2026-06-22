@@ -1,10 +1,11 @@
 import type * as React from 'react'
 import { useEffect, useRef, useState } from 'react'
 
+import { useTranslation } from '@/hooks/use-translation'
 import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from '@/components/ui/context-menu'
-import { CopyButton } from '@/components/ui/copy-button'
+import { writeClipboardText } from '@/components/ui/copy-button'
 import {
   Dialog,
   DialogContent,
@@ -16,66 +17,16 @@ import {
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
 import { renameSession } from '@/hermes'
-import { useI18n } from '@/i18n'
 import { triggerHaptic } from '@/lib/haptics'
 import { exportSession } from '@/lib/session-export'
-import { activeGateway } from '@/store/gateway'
 import { notify, notifyError } from '@/store/notifications'
-import { $activeSessionId, $selectedStoredSessionId, setSessions } from '@/store/session'
-import { canOpenSessionWindow, openSessionInNewWindow } from '@/store/windows'
-
-import type { SessionTitleResponse } from '../../types'
-
-// Rename a session, preferring the gateway's session.title RPC over REST.
-//
-// A freshly *branched* session (and any brand-new chat) lives only in the
-// gateway's in-memory _sessions map keyed by its RUNTIME id — no row is
-// persisted to state.db until the first turn. REST PATCH /api/sessions/{id}
-// resolves against the stored sessions table, so it 404s ("Session not found")
-// on these runtime-only sessions. The session.title RPC resolves the live
-// runtime session AND persists the row on demand, so it succeeds where REST
-// cannot. This mirrors the /title slash command's fix (use-prompt-actions.ts).
-//
-// We only take the RPC path for the ACTIVE/selected session: its runtime id is
-// known ($activeSessionId) and it lives on the active gateway, so there is no
-// profile-routing ambiguity. Every other row (already persisted, possibly on a
-// background profile) keeps the REST path, which handles profile scoping and a
-// non-empty title is required by the RPC (it rejects clears), so clears stay on
-// REST too.
-export async function renameSessionPreferringRpc(
-  storedSessionId: string,
-  title: string,
-  profile?: string
-): Promise<{ title?: string }> {
-  const isActiveRow = storedSessionId === $selectedStoredSessionId.get()
-  const runtimeId = isActiveRow ? $activeSessionId.get() : null
-  const gateway = activeGateway()
-
-  if (title && runtimeId && gateway) {
-    try {
-      const result = await gateway.request<SessionTitleResponse>('session.title', {
-        session_id: runtimeId,
-        title
-      })
-
-      return { title: result?.title ?? title }
-    } catch (err) {
-      // Fall through to REST — e.g. the socket is mid-reconnect. REST still
-      // works for any session that already has a persisted row. Log so a
-      // genuine RPC-side failure (which then surfaces a REST 404 for the
-      // runtime id) is at least diagnosable instead of silently swallowed.
-      console.warn('session.title RPC rename failed; falling back to REST', err)
-    }
-  }
-
-  return renameSession(storedSessionId, title, profile)
-}
+import { setSessions } from '@/store/session'
+import { t } from '@/store/i18n'
 
 interface SessionActions {
   sessionId: string
   title: string
   pinned?: boolean
-  profile?: string
   onPin?: () => void
   onArchive?: () => void
   onDelete?: () => void
@@ -92,48 +43,43 @@ interface ItemSpec {
   variant?: 'destructive'
 }
 
-function useSessionActions({ sessionId, title, pinned = false, profile, onPin, onArchive, onDelete }: SessionActions) {
-  const { t } = useI18n()
-  const r = t.sidebar.row
+function useSessionActions({ sessionId, title, pinned = false, onPin, onArchive, onDelete }: SessionActions) {
+  const { t } = useTranslation()
   const [renameOpen, setRenameOpen] = useState(false)
 
-  const pinItem: ItemSpec = {
-    disabled: !onPin,
-    icon: 'pin',
-    label: pinned ? r.unpin : r.pin,
-    onSelect: () => {
-      triggerHaptic('selection')
-      onPin?.()
-    }
-  }
-
   const items: ItemSpec[] = [
-    ...(canOpenSessionWindow()
-      ? [
-          {
-            disabled: !sessionId,
-            icon: 'link-external',
-            label: r.newWindow,
-            onSelect: () => {
-              triggerHaptic('selection')
-              void openSessionInNewWindow(sessionId)
-            }
-          }
-        ]
-      : []),
+    {
+      disabled: !onPin,
+      icon: 'pin',
+      label: pinned ? t('sessions.unpin') : t('sessions.pin'),
+      onSelect: () => {
+        triggerHaptic('selection')
+        onPin?.()
+      }
+    },
+    {
+      disabled: !sessionId,
+      icon: 'copy',
+      label: t('sessions.copyId'),
+      onSelect: event => {
+        event.preventDefault()
+        triggerHaptic('selection')
+        void writeClipboardText(sessionId).catch(err => notifyError(err, 'Could not copy session ID'))
+      }
+    },
     {
       disabled: !sessionId,
       icon: 'cloud-download',
-      label: r.export,
+      label: t('sessions.export'),
       onSelect: () => {
         triggerHaptic('selection')
-        void exportSession(sessionId, { profile, title })
+        void exportSession(sessionId, { title })
       }
     },
     {
       disabled: !sessionId,
       icon: 'edit',
-      label: r.rename,
+      label: t('sessions.rename'),
       onSelect: () => {
         triggerHaptic('selection')
         setRenameOpen(true)
@@ -142,7 +88,7 @@ function useSessionActions({ sessionId, title, pinned = false, profile, onPin, o
     {
       disabled: !onArchive,
       icon: 'archive',
-      label: r.archive,
+      label: t('sessions.archive'),
       onSelect: () => {
         triggerHaptic('selection')
         onArchive?.()
@@ -152,7 +98,7 @@ function useSessionActions({ sessionId, title, pinned = false, profile, onPin, o
       className: 'text-destructive focus:text-destructive',
       disabled: !onDelete,
       icon: 'trash',
-      label: t.common.delete,
+      label: t('common.delete'),
       onSelect: () => {
         triggerHaptic('warning')
         onDelete?.()
@@ -161,37 +107,16 @@ function useSessionActions({ sessionId, title, pinned = false, profile, onPin, o
     }
   ]
 
-  const renderMenuItem = (Item: MenuItem, { className, disabled, icon, label, onSelect, variant }: ItemSpec) => (
-    <Item className={className} disabled={disabled} key={label} onSelect={onSelect} variant={variant}>
-      <Codicon name={icon} size="0.875rem" />
-      <span>{label}</span>
-    </Item>
-  )
-
-  const renderItems = (Item: MenuItem) => (
-    <>
-      {renderMenuItem(Item, pinItem)}
-      <CopyButton
-        appearance={Item === DropdownMenuItem ? 'menu-item' : 'context-menu-item'}
-        disabled={!sessionId}
-        errorMessage={r.copyIdFailed}
-        key={r.copyId}
-        label={r.copyId}
-        onCopyError={err => notifyError(err, r.copyIdFailed)}
-        text={sessionId}
-      />
-      {items.map(spec => renderMenuItem(Item, spec))}
-    </>
-  )
+  const renderItems = (Item: MenuItem) =>
+    items.map(({ className, disabled, icon, label, onSelect, variant }) => (
+      <Item className={className} disabled={disabled} key={label} onSelect={onSelect} variant={variant}>
+        <Codicon name={icon} size="0.875rem" />
+        <span>{label}</span>
+      </Item>
+    ))
 
   const renameDialog = (
-    <RenameSessionDialog
-      currentTitle={title}
-      onOpenChange={setRenameOpen}
-      open={renameOpen}
-      profile={profile}
-      sessionId={sessionId}
-    />
+    <RenameSessionDialog currentTitle={title} onOpenChange={setRenameOpen} open={renameOpen} sessionId={sessionId} />
   )
 
   return { renameDialog, renderItems }
@@ -203,7 +128,6 @@ interface SessionActionsMenuProps
 }
 
 export function SessionActionsMenu({ children, align = 'end', sideOffset = 6, ...actions }: SessionActionsMenuProps) {
-  const { t } = useI18n()
   const { renameDialog, renderItems } = useSessionActions(actions)
 
   return (
@@ -212,7 +136,7 @@ export function SessionActionsMenu({ children, align = 'end', sideOffset = 6, ..
         <DropdownMenuTrigger asChild>{children}</DropdownMenuTrigger>
         <DropdownMenuContent
           align={align}
-          aria-label={t.sidebar.row.actionsFor(actions.title)}
+          aria-label={`${t('sessions.actions')} ${actions.title}`}
           className="w-40"
           sideOffset={sideOffset}
         >
@@ -229,14 +153,13 @@ interface SessionContextMenuProps extends SessionActions {
 }
 
 export function SessionContextMenu({ children, ...actions }: SessionContextMenuProps) {
-  const { t } = useI18n()
   const { renameDialog, renderItems } = useSessionActions(actions)
 
   return (
     <>
       <ContextMenu>
         <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
-        <ContextMenuContent aria-label={t.sidebar.row.actionsFor(actions.title)} className="w-40">
+        <ContextMenuContent aria-label={`Actions for ${actions.title}`} className="w-40">
           {renderItems(ContextMenuItem)}
         </ContextMenuContent>
       </ContextMenu>
@@ -250,12 +173,9 @@ interface RenameSessionDialogProps {
   onOpenChange: (open: boolean) => void
   sessionId: string
   currentTitle: string
-  profile?: string
 }
 
-function RenameSessionDialog({ open, onOpenChange, sessionId, currentTitle, profile }: RenameSessionDialogProps) {
-  const { t } = useI18n()
-  const r = t.sidebar.row
+function RenameSessionDialog({ open, onOpenChange, sessionId, currentTitle }: RenameSessionDialogProps) {
   const [value, setValue] = useState(currentTitle)
   const [submitting, setSubmitting] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)
@@ -283,13 +203,13 @@ function RenameSessionDialog({ open, onOpenChange, sessionId, currentTitle, prof
     setSubmitting(true)
 
     try {
-      const result = await renameSessionPreferringRpc(sessionId, next, profile)
+      const result = await renameSession(sessionId, next)
       const finalTitle = result.title || next || ''
       setSessions(prev => prev.map(s => (s.id === sessionId ? { ...s, title: finalTitle || null } : s)))
-      notify({ durationMs: 2_000, kind: 'success', message: r.renamed })
+      notify({ durationMs: 2_000, kind: 'success', message: t('sessions.renamed') })
       onOpenChange(false)
     } catch (err) {
-      notifyError(err, r.renameFailed)
+      notifyError(err, t('sessions.renameFailed'))
     } finally {
       setSubmitting(false)
     }
@@ -299,8 +219,8 @@ function RenameSessionDialog({ open, onOpenChange, sessionId, currentTitle, prof
     <Dialog onOpenChange={onOpenChange} open={open}>
       <DialogContent className="max-w-md">
         <DialogHeader>
-          <DialogTitle>{r.renameTitle}</DialogTitle>
-          <DialogDescription>{r.renameDesc}</DialogDescription>
+          <DialogTitle>{t('sessions.renameDialog')}</DialogTitle>
+          <DialogDescription>{t('sessions.renameDesc')}</DialogDescription>
         </DialogHeader>
         <Input
           autoFocus
@@ -314,16 +234,16 @@ function RenameSessionDialog({ open, onOpenChange, sessionId, currentTitle, prof
               onOpenChange(false)
             }
           }}
-          placeholder={r.untitledPlaceholder}
+          placeholder={t('sessions.untitled')}
           ref={inputRef}
           value={value}
         />
         <DialogFooter>
           <Button disabled={submitting} onClick={() => onOpenChange(false)} type="button" variant="ghost">
-            {t.common.cancel}
+            {t('common.cancel')}
           </Button>
           <Button disabled={submitting} onClick={() => void submit()} type="button">
-            {t.common.save}
+            {t('common.save')}
           </Button>
         </DialogFooter>
       </DialogContent>

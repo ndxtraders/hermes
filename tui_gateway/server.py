@@ -381,14 +381,7 @@ def _release_active_session_slot(session: dict | None) -> None:
 
 
 def _finalize_session(session: dict | None, end_reason: str = "tui_close") -> None:
-    """Best-effort finalize hook + memory commit for a session.
-
-    Fires ``on_session_end`` plugin hook and attempts to persist any
-    unflushed messages before closing the session.  This mirrors the
-    CLI's exit-path behaviour and prevents data loss when the TUI is
-    force-quit (double Ctrl‑C, terminal‑close, SIGHUP) while the agent
-    is mid‑turn.
-    """
+    """Best-effort finalize hook + memory commit for a session."""
     if not session or session.get("_finalized"):
         return
     session["_finalized"] = True
@@ -404,51 +397,6 @@ def _finalize_session(session: dict | None, end_reason: str = "tui_close") -> No
             history = list(session.get("history", []))
     else:
         history = list(session.get("history", []))
-
-    # ── Persist unflushed messages to SQLite ──────────────────────────
-    # Two sources, tried in order of freshness:
-    #   1. agent._session_messages — set by the last _persist_session()
-    #      call inside run_conversation().  This is the most recent
-    #      snapshot the agent thread wrote, and may include partial
-    #      turn data that hasn't reached session["history"] yet.
-    #   2. session["history"] — updated after run_conversation()
-    #      returns.  Stale when the agent is mid‑turn, but correct
-    #      when the turn completed before finalize.
-    # Best‑effort — the agent thread may still be mid‑turn, so only
-    # previously completed messages are guaranteed.
-    if agent is not None and hasattr(agent, "_persist_session"):
-        snapshot = (
-            getattr(agent, "_session_messages", None)
-            or history
-        )
-        if snapshot:
-            try:
-                agent._persist_session(snapshot, conversation_history=history)
-            except Exception:
-                pass
-
-    # ── Plugin hook: on_session_end ────────────────────────────────────
-    # Signals every plugin that the session is closing, with
-    # interrupted=True so crash‑recovery plugins can flush buffers,
-    # persist state, or close connections before the gateway exits.
-    # Mirrors cli.py's atexit handler that fires the same hook when
-    # the user Ctrl‑C's mid‑turn.
-    if agent is not None:
-        try:
-            from hermes_cli.plugins import invoke_hook
-
-            invoke_hook(
-                "on_session_end",
-                session_id=getattr(agent, "session_id", None)
-                or session.get("session_key", ""),
-                completed=False,
-                interrupted=True,
-                model=getattr(agent, "model", "unknown"),
-                platform=getattr(agent, "platform", None) or "tui",
-            )
-        except Exception:
-            pass
-
     if agent is not None and history and hasattr(agent, "commit_memory_session"):
         try:
             agent.commit_memory_session(history)
@@ -2300,25 +2248,6 @@ def _apply_model_switch(
     if not result.success:
         raise ValueError(result.error_message or "model switch failed")
 
-    if agent:
-        try:
-            from hermes_cli.context_switch_guard import merge_preflight_compression_warning
-
-            _cfg_ctx = None
-            if isinstance(cfg, dict):
-                _mc = cfg.get("model", {})
-                if isinstance(_mc, dict) and _mc.get("context_length") is not None:
-                    _cfg_ctx = int(_mc["context_length"])
-            merge_preflight_compression_warning(
-                result,
-                agent=agent,
-                messages=list(session.get("history", [])),
-                custom_providers=custom_provs,
-                config_context_length=_cfg_ctx,
-            )
-        except Exception as exc:
-            logger.debug("preflight-compression switch warning failed: %s", exc)
-
     if not confirm_expensive_model:
         try:
             from hermes_cli.model_cost_guard import expensive_model_warning
@@ -2333,38 +2262,21 @@ def _apply_model_switch(
         except Exception:
             warning = None
         if warning is not None:
-            confirm_msg = warning.message
-            if result.warning_message:
-                confirm_msg = f"{confirm_msg}\n\n{result.warning_message}"
             return {
                 "value": result.new_model,
-                "warning": confirm_msg,
+                "warning": warning.message,
                 "confirm_required": True,
-                "confirm_message": confirm_msg,
+                "confirm_message": warning.message,
             }
 
     if agent:
-        try:
-            agent.switch_model(
-                new_model=result.new_model,
-                new_provider=result.target_provider,
-                api_key=result.api_key,
-                base_url=result.base_url,
-                api_mode=result.api_mode,
-            )
-        except Exception as exc:
-            # The in-place swap rolled the agent back to the old working
-            # model/client and re-raised.  Abort the commit: do NOT restart the
-            # slash worker, persist runtime, append the switch marker, set a
-            # session model_override, or persist to config — all of which would
-            # otherwise leave the session pinned to a broken model and kill the
-            # conversation on the next turn (#50163).  A failed switch is a
-            # no-op; surface a clean error to the client.
-            logger.warning("In-place model switch failed for TUI agent: %s", exc)
-            raise ValueError(
-                f"Model switch to {result.new_model} failed ({exc}); "
-                f"staying on {getattr(agent, 'model', current_model)}."
-            ) from exc
+        agent.switch_model(
+            new_model=result.new_model,
+            new_provider=result.target_provider,
+            api_key=result.api_key,
+            base_url=result.base_url,
+            api_mode=result.api_mode,
+        )
         _restart_slash_worker(sid, session)
         _persist_live_session_runtime(session)
         _persist_live_session_system_prompt(session)
@@ -2696,9 +2608,6 @@ def _session_info(agent, session: dict | None = None) -> dict:
                 session = candidate
                 break
     cwd = _session_cwd(session)
-    session_key = str(
-        (session or {}).get("session_key") or getattr(agent, "session_id", "") or ""
-    )
     cfg_personality = ((_load_cfg().get("display") or {}).get("personality") or "")
     personality = (session or {}).get("personality", cfg_personality)
     reasoning_config = getattr(agent, "reasoning_config", None)
@@ -2723,9 +2632,8 @@ def _session_info(agent, session: dict | None = None) -> dict:
             is_session_yolo_enabled,
         )
 
-        session_yolo = (
-            bool(is_session_yolo_enabled(session_key)) if session_key else False
-        )
+        session_key = (session or {}).get("session_key")
+        session_yolo = bool(is_session_yolo_enabled(session_key)) if session_key else False
         yolo = bool(_YOLO_MODE_FROZEN) or session_yolo or _get_approval_mode() == "off"
     except Exception:
         yolo = False
@@ -2742,7 +2650,6 @@ def _session_info(agent, session: dict | None = None) -> dict:
         "branch": _git_branch_for_cwd(cwd),
         "personality": str(personality or ""),
         "running": bool((session or {}).get("running")),
-        "title": _session_live_title(session or {}, session_key) if session_key else "",
         "desktop_contract": DESKTOP_BACKEND_CONTRACT,
         "version": "",
         "release_date": "",
@@ -2805,16 +2712,6 @@ def _tool_ctx(name: str, args: dict) -> str:
         return build_tool_preview(name, args, max_len=80) or ""
     except Exception:
         return ""
-
-
-def _emit_session_info_for_session(sid: str, session: dict) -> None:
-    agent = session.get("agent")
-    if agent is None:
-        return
-    try:
-        _emit("session.info", sid, _session_info(agent, session))
-    except Exception:
-        pass
 
 
 # Tool Args/Result text shipped to the TUI for the verbose trail line. The TUI
@@ -3624,91 +3521,7 @@ def _reset_session_agent(sid: str, session: dict) -> dict:
     return info
 
 
-def _schedule_mcp_late_refresh(sid: str, agent) -> None:
-    """Refresh a session's tool snapshot when MCP discovery lands late.
-
-    The agent snapshots ``agent.tools`` once at build time and never re-reads
-    the registry (run_agent/agent_init). ``_make_agent`` briefly joins the
-    background MCP discovery thread (``wait_for_mcp_discovery``, bounded by the
-    ``mcp_discovery_timeout`` config value, default 1.5s) so
-    already-spawning servers land in that snapshot — but a server that takes
-    longer than the bound to connect (common for an HTTP MCP server on first
-    connect) lands *after* the agent is built. Its tools are then absent from
-    both the agent and the banner for the whole session, even though the
-    classic CLI shows them (the CLI re-derives ``get_tool_definitions`` at
-    banner render time, which re-waits, so it picks them up).
-
-    This schedules an off-critical-path daemon that waits for discovery to
-    finish, then rebuilds the snapshot and re-emits ``session.info`` so both
-    the agent's callable tools and the banner count catch up — the same
-    rebuild ``/reload-mcp`` performs, but automatic.
-
-    Cache safety: the rebuild only runs while the session is still pre-first-
-    turn (no API call made yet → nothing cached to invalidate). If the user
-    has already sent a message, we leave the snapshot frozen rather than
-    invalidate the prompt cache mid-conversation — those late tools then
-    require an explicit ``/reload-mcp`` (which gates on user consent), exactly
-    as today. No-op when discovery already finished before the agent build.
-    """
-    try:
-        from tui_gateway.entry import mcp_discovery_in_flight, join_mcp_discovery
-    except Exception:
-        return
-    if not mcp_discovery_in_flight():
-        return
-
-    def _wait_then_refresh() -> None:
-        # Bounded but generous — a server still not connected after this is
-        # genuinely slow/dead; the user can /reload-mcp once it recovers.
-        if not join_mcp_discovery(timeout=30.0):
-            return
-        with _sessions_lock:
-            session = _sessions.get(sid)
-            # Session may have been closed/reset while we waited.
-            if session is None or session.get("agent") is not agent:
-                return
-            # Cache safety: never rebuild the tool list once the conversation
-            # has started — that would invalidate the cached prompt prefix.
-            if (
-                int(getattr(agent, "_user_turn_count", 0) or 0) > 0
-                or int(getattr(agent, "_api_call_count", 0) or 0) > 0
-            ):
-                return
-            try:
-                from tools.mcp_tool import refresh_agent_mcp_tools
-
-                added = refresh_agent_mcp_tools(agent, quiet_mode=True)
-            except Exception as exc:
-                logger.warning(
-                    "Late MCP refresh: tool snapshot rebuild failed for %s: %s",
-                    sid,
-                    exc,
-                )
-                return
-            # No new tools landed (discovery added nothing) → don't churn the client.
-            if not added:
-                return
-            info = _session_info(agent, session)
-        # Emit outside the lock — write_json must not block under _sessions_lock.
-        _emit("session.info", sid, info)
-
-    threading.Thread(
-        target=_wait_then_refresh,
-        name=f"tui-mcp-late-refresh-{sid}",
-        daemon=True,
-    ).start()
-
-
-def _make_agent(
-    sid: str,
-    key: str,
-    session_id: str | None = None,
-    session_db=None,
-    model_override: dict | str | None = None,
-    provider_override: str | None = None,
-    reasoning_config_override: dict | None = None,
-    service_tier_override: str | None = None,
-):
+def _make_agent(sid: str, key: str, session_id: str | None = None, session_db=None):
     from run_agent import AIAgent
     from hermes_cli.runtime_provider import resolve_runtime_provider
 
@@ -4527,19 +4340,7 @@ def _(rid, params: dict) -> dict:
         cols = int(params.get("cols", 80))
     except (TypeError, ValueError):
         cols = 80
-    # ``profile`` (app-global remote mode): resume a session that lives in another
-    # local profile's state.db. None/own profile → the launch profile (unchanged).
-    profile = (params.get("profile") or "").strip() or None
-    profile_home = _profile_home(profile)
-
-    # In a profile scope, the agent OWNS a long-lived db handle bound to that
-    # profile (do NOT auto-close it here). Otherwise reuse the shared launch db.
-    if profile_home is not None:
-        from hermes_state import SessionDB
-
-        db = SessionDB(db_path=profile_home / "state.db")
-    else:
-        db = _get_db()
+    db = _get_db()
     if db is None:
         return _db_unavailable_error(rid, code=5000)
 
@@ -4752,9 +4553,6 @@ def _(rid, params: dict) -> dict:
         if lease is not None:
             lease.release()
         return _err(rid, 5000, f"resume failed: {e}")
-    finally:
-        if home_token is not None:
-            reset_hermes_home_override(home_token)
 
     # Double-checked locking: another concurrent resume may have created the
     # live session while we were building. Re-check under the lock; if it won,
@@ -4804,12 +4602,6 @@ def _(rid, params: dict) -> dict:
                         "model_override"
                     ]
                 _sessions[sid]["display_history_prefix"] = display_history_prefix
-                # Remember the profile home so each turn re-binds HERMES_HOME (the
-                # agent persists to its own db, but mid-turn home reads — memory,
-                # skills — must resolve to the resumed profile too).
-                if profile_home is not None:
-                    _sessions[sid]["profile_home"] = str(profile_home)
-                _sessions[sid]["active_session_lease"] = lease
         except Exception as e:
             if lease is not None:
                 lease.release()
@@ -5112,7 +4904,6 @@ def _(rid, params: dict) -> dict:
                 session["pending_title"] = None
         except Exception:
             resolved_title = fallback
-        _emit_session_info_for_session(params.get("session_id", ""), session)
         return _ok(
             rid,
             {
@@ -5126,13 +4917,11 @@ def _(rid, params: dict) -> dict:
     try:
         if db.set_session_title(key, title):
             session["pending_title"] = None
-            _emit_session_info_for_session(params.get("session_id", ""), session)
             return _ok(rid, {"pending": False, "title": title})
         # rowcount == 0 can mean "same value" as well as "missing row".
         existing_row = db.get_session(key)
         if existing_row:
             session["pending_title"] = None
-            _emit_session_info_for_session(params.get("session_id", ""), session)
             return _ok(
                 rid,
                 {
@@ -5154,12 +4943,10 @@ def _(rid, params: dict) -> dict:
         with _session_db(session) as scoped_db:
             if scoped_db is not None and scoped_db.set_session_title(key, title):
                 session["pending_title"] = None
-                _emit_session_info_for_session(params.get("session_id", ""), session)
                 return _ok(rid, {"pending": False, "title": title})
         # Row creation didn't take (DB unavailable, or a concurrent writer) —
         # fall back to queuing so the post-turn apply block can still recover.
         session["pending_title"] = title
-        _emit_session_info_for_session(params.get("session_id", ""), session)
         return _ok(rid, {"pending": True, "title": title})
     except ValueError as e:
         return _err(rid, 4022, str(e))
@@ -5840,13 +5627,33 @@ def _(rid, params: dict) -> dict:
 @method("session.close")
 def _(rid, params: dict) -> dict:
     sid = params.get("session_id", "")
-    # Serialize against the WS-orphan reaper (which also pops under
-    # _session_resume_lock) so a disconnect-reap and an explicit close can't
-    # both tear the same session down. _close_session_by_id is the single
-    # idempotent teardown path (pop + _teardown_session) and returns False
-    # when the session is already gone.
+    current = _sessions.get(sid)
+    if not current:
+        return _ok(rid, {"closed": False})
     with _session_resume_lock:
-        return _ok(rid, {"closed": _close_session_by_id(sid, end_reason="tui_close")})
+        session = _sessions.pop(sid, None)
+        if not session:
+            return _ok(rid, {"closed": False})
+        _finalize_session(session)
+        try:
+            from tools.approval import unregister_gateway_notify
+
+            unregister_gateway_notify(session["session_key"])
+        except Exception:
+            pass
+        try:
+            agent = session.get("agent")
+            if agent and hasattr(agent, "close"):
+                agent.close()
+        except Exception:
+            pass
+        try:
+            worker = session.get("slash_worker")
+            if worker:
+                worker.close()
+        except Exception:
+            pass
+    return _ok(rid, {"closed": True})
 
 
 @method("session.branch")
@@ -8001,45 +7808,6 @@ def _(rid, params: dict) -> dict:
                     session["show_reasoning"] = False
                 return _ok(rid, {"key": key, "value": "hide"})
 
-            # /reasoning full | clamp — parity with the classic CLI's
-            # reasoning_full toggle. The TUI renders thinking as an
-            # expand/collapse section rather than a fixed 10-line recap, so
-            # full maps to sections.thinking=expanded and clamp to collapsed.
-            # display.reasoning_full is persisted too so the config key stays
-            # consistent across the CLI and TUI surfaces.
-            if arg in {"full", "all"}:
-                cfg = _load_cfg()
-                display = (
-                    cfg.get("display") if isinstance(cfg.get("display"), dict) else {}
-                )
-                sections = (
-                    display.get("sections")
-                    if isinstance(display.get("sections"), dict)
-                    else {}
-                )
-                display["reasoning_full"] = True
-                sections["thinking"] = "expanded"
-                display["sections"] = sections
-                cfg["display"] = display
-                _save_cfg(cfg)
-                return _ok(rid, {"key": key, "value": "full"})
-            if arg in {"clamp", "collapse", "short"}:
-                cfg = _load_cfg()
-                display = (
-                    cfg.get("display") if isinstance(cfg.get("display"), dict) else {}
-                )
-                sections = (
-                    display.get("sections")
-                    if isinstance(display.get("sections"), dict)
-                    else {}
-                )
-                display["reasoning_full"] = False
-                sections["thinking"] = "collapsed"
-                display["sections"] = sections
-                cfg["display"] = display
-                _save_cfg(cfg)
-                return _ok(rid, {"key": key, "value": "clamp"})
-
             parsed = parse_reasoning_effort(arg)
             if parsed is None:
                 return _err(rid, 4002, f"unknown reasoning value: {value}")
@@ -9879,49 +9647,9 @@ def _mirror_slash_side_effects(sid: str, session: dict, command: str) -> str:
             agent.ephemeral_system_prompt = new_prompt or None
             agent._cached_system_prompt = None
         elif name == "compress" and agent:
-            # Mirror the session.compress RPC: build a before/after summary so
-            # the user gets feedback (#46686). The slash path previously just
-            # compressed + emitted session.info and returned "", so the TUI
-            # showed no "compressed N → M messages / ~X → ~Y tokens" stats
-            # while CLI and gateway both did.
-            from agent.manual_compression_feedback import summarize_manual_compression
-            from agent.model_metadata import estimate_request_tokens_rough
-
-            with session["history_lock"]:
-                _before_messages = list(session.get("history", []))
-            _before_count = len(_before_messages)
-            _sys_prompt = getattr(agent, "_cached_system_prompt", "") or ""
-            _tools = getattr(agent, "tools", None) or None
-            _before_tokens = (
-                estimate_request_tokens_rough(
-                    _before_messages, system_prompt=_sys_prompt, tools=_tools
-                )
-                if _before_count
-                else 0
-            )
-
             _compress_session_history(session, arg)
             _sync_session_key_after_compress(sid, session)
-
-            with session["history_lock"]:
-                _after_messages = list(session.get("history", []))
-            _sys_prompt_after = getattr(agent, "_cached_system_prompt", "") or _sys_prompt
-            _tools_after = getattr(agent, "tools", None) or _tools
-            _after_tokens = (
-                estimate_request_tokens_rough(
-                    _after_messages, system_prompt=_sys_prompt_after, tools=_tools_after
-                )
-                if _after_messages
-                else 0
-            )
             _emit("session.info", sid, _session_info(agent, session))
-            _fb = summarize_manual_compression(
-                _before_messages, _after_messages, _before_tokens, _after_tokens
-            )
-            _lines = [_fb["headline"], _fb["token_line"]]
-            if _fb.get("note"):
-                _lines.append(_fb["note"])
-            return "\n".join(_lines)
         elif name == "fast" and agent:
             mode = arg.lower()
             if mode in {"fast", "on"}:
