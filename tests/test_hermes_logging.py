@@ -1,23 +1,17 @@
 """Tests for hermes_logging — centralized logging setup."""
-import io
+
 import logging
 import os
 import stat
 import sys
 import threading
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 import hermes_logging
-# Use whatever RotatingFileHandler class hermes_logging actually resolved so
-# the autouse fixture's isinstance checks (which strip rotating handlers
-# between tests) match the real handlers on every platform. hermes_logging
-# aliases concurrent-log-handler's ConcurrentRotatingFileHandler on Windows
-# (the #44873 fix) but keeps stdlib RotatingFileHandler on POSIX, so importing
-# the name from the module under test keeps the two in lockstep.
-from hermes_logging import RotatingFileHandler
 
 
 @pytest.fixture(autouse=True)
@@ -311,7 +305,7 @@ class TestGatewayMode:
         """gateway.log captures records from gateway.* loggers."""
         hermes_logging.setup_logging(hermes_home=hermes_home, mode="gateway")
 
-        gw_logger = logging.getLogger("plugins.platforms.telegram.adapter")
+        gw_logger = logging.getLogger("gateway.platforms.telegram")
         gw_logger.info("telegram connected")
 
         for h in logging.getLogger().handlers:
@@ -558,14 +552,9 @@ class TestComponentFilter:
         assert f.filter(record) is True
 
     def test_passes_nested_matching_prefix(self):
-        # Migrated platform adapters log under plugins.platforms.* (#41112);
-        # the gateway component filter is built from COMPONENT_PREFIXES["gateway"]
-        # (which includes "plugins.platforms"), so such records pass.
-        f = hermes_logging._ComponentFilter(
-            hermes_logging.COMPONENT_PREFIXES["gateway"]
-        )
+        f = hermes_logging._ComponentFilter(("gateway",))
         record = logging.LogRecord(
-            "plugins.platforms.telegram.adapter", logging.INFO, "", 0, "msg", (), None
+            "gateway.platforms.telegram", logging.INFO, "", 0, "msg", (), None
         )
         assert f.filter(record) is True
 
@@ -597,16 +586,10 @@ class TestComponentPrefixes:
 
     def test_gateway_prefix(self):
         assert "gateway" in hermes_logging.COMPONENT_PREFIXES
-        # The gateway component captures core gateway logs, the hermes_plugins
-        # facility, and plugins.platforms (messaging-platform adapters that
-        # migrated out of gateway/platforms/ into bundled plugins, #41112).
-        # Assert the required members as an invariant rather than an exact
-        # tuple snapshot so adding future gateway-component prefixes doesn't
-        # break this test.
-        gateway_prefixes = hermes_logging.COMPONENT_PREFIXES["gateway"]
-        assert "gateway" in gateway_prefixes
-        assert "hermes_plugins" in gateway_prefixes
-        assert "plugins.platforms" in gateway_prefixes
+        # The gateway component captures both core gateway logs and the
+        # hermes_plugins facility (plugin-installed gateway adapters log
+        # under that prefix).
+        assert ("gateway", "hermes_plugins") == hermes_logging.COMPONENT_PREFIXES["gateway"]
 
     def test_agent_prefix(self):
         prefixes = hermes_logging.COMPONENT_PREFIXES["agent"]
