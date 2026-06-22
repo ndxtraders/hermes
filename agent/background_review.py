@@ -24,6 +24,8 @@ import logging
 import os
 from typing import Any, Dict, List, Optional
 
+from agent.tool_dispatch_helpers import _trajectory_normalize_msg
+
 logger = logging.getLogger(__name__)
 
 
@@ -615,6 +617,9 @@ def _run_review_in_thread(
                 ),
             )
             try:
+                review_history = [
+                    _trajectory_normalize_msg(m) for m in messages_snapshot
+                ]
                 review_agent.run_conversation(
                     user_message=(
                         prompt
@@ -622,7 +627,7 @@ def _run_review_in_thread(
                         "management tools. Other tools will be denied "
                         "at runtime — do not attempt them."
                     ),
-                    conversation_history=messages_snapshot,
+                    conversation_history=review_history,
                 )
             finally:
                 clear_thread_tool_whitelist()
