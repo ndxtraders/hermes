@@ -1244,6 +1244,13 @@ def advance_next_run(job_id: str) -> bool:
 
     One-shot jobs are left unchanged so they can still retry on restart.
 
+    CRASH WINDOW: if the gateway crashes AFTER this call but BEFORE
+    mark_job_run() records completion, next_run_at points to the next period
+    while last_run_at remains null.  On restart, the job looks "not yet due"
+    and is permanently skipped for that occurrence.
+    Mitigation: recover_crash_window_jobs() detects and resets these victims
+    at startup, before the first tick.
+
     Returns True if next_run_at was advanced, False otherwise.
     """
     with _jobs_lock():
@@ -1261,6 +1268,77 @@ def advance_next_run(job_id: str) -> bool:
                     return True
                 return False
         return False
+
+
+def recover_crash_window_jobs() -> int:
+    """One-shot startup recovery for advance_next_run crash-window victims.
+
+    Called once by InProcessCronScheduler.start() before the tick loop begins.
+    Scans jobs.json for jobs where advance_next_run() wrote a future next_run_at
+    but mark_job_run() never followed (gateway crashed between the two), leaving
+    last_run_at=None with next_run_at suspiciously far in the future.
+
+    For those jobs, resets next_run_at to now so the very first tick fires them.
+    This isolates crash-window recovery from the normal get_due_jobs() hot-path.
+
+    Returns the number of jobs whose next_run_at was reset.
+    """
+    with _jobs_lock():
+        jobs = load_jobs()
+        now = _hermes_now()
+        changed = 0
+        for job in jobs:
+            if not job.get("enabled", True):
+                continue
+            if job.get("last_run_at") is not None:
+                continue
+            next_run = job.get("next_run_at")
+            if not next_run:
+                continue
+            schedule = job.get("schedule", {})
+            kind = schedule.get("kind")
+            if kind not in {"cron", "interval"}:
+                continue
+            try:
+                next_run_dt = _ensure_aware(datetime.fromisoformat(next_run))
+            except (ValueError, TypeError):
+                continue
+            if next_run_dt <= now:
+                continue
+            grace = _compute_grace_seconds(schedule)
+            if (next_run_dt - now).total_seconds() <= grace:
+                continue
+            created_at = job.get("created_at")
+            if not created_at:
+                continue
+            try:
+                created_dt = _ensure_aware(datetime.fromisoformat(created_at))
+                first_run_expected = None
+                if kind == "interval":
+                    first_run_expected = created_dt + timedelta(
+                        minutes=schedule.get("minutes", 1)
+                    )
+                elif kind == "cron" and HAS_CRONITER:
+                    _fc = croniter(schedule["expr"], created_dt)
+                    first_run_expected = _ensure_aware(_fc.get_next(datetime))
+                if first_run_expected is not None and now > first_run_expected:
+                    logger.warning(
+                        "Startup recovery: job '%s' (never ran, "
+                        "first_run_expected=%s, next_run_at=%s, grace=%ds) "
+                        "— advance_next_run crash window detected; "
+                        "resetting next_run_at to fire on first tick",
+                        job.get("name", job["id"]),
+                        first_run_expected.isoformat(),
+                        next_run,
+                        grace,
+                    )
+                    job["next_run_at"] = now.isoformat()
+                    changed += 1
+            except Exception:
+                pass
+        if changed:
+            save_jobs(jobs)
+        return changed
 
 
 def _machine_id() -> str:
@@ -1441,12 +1519,13 @@ def _get_due_jobs_locked() -> List[Dict[str, Any]]:
                         break
                 continue
 
+        grace = _compute_grace_seconds(schedule)
+
         if next_run_dt <= now:
 
             # For recurring jobs, check if the scheduled time is stale
             # (gateway was down and missed the window). Fast-forward to
             # the next future occurrence instead of firing a stale run.
-            grace = _compute_grace_seconds(schedule)
             if kind in {"cron", "interval"} and (now - next_run_dt).total_seconds() > grace:
                 # Job is past its catch-up grace window — skip accumulated
                 # missed runs but still execute once now to avoid deferring

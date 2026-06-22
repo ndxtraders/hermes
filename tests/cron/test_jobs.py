@@ -20,6 +20,7 @@ from cron.jobs import (
     mark_job_run,
     advance_next_run,
     get_due_jobs,
+    recover_crash_window_jobs,
     save_job_output,
 )
 
@@ -1047,6 +1048,151 @@ class TestGetDueJobs:
         # the repair path (it either fires or fast-forwards via the normal path).
         nr = get_job("cron-wall-equal")["next_run_at"]
         assert nr is None or datetime.fromisoformat(nr).utcoffset() == now.utcoffset() or "+10:00" in nr
+
+
+    # ── crash-window catch-up (advance_next_run survived but mark_job_run didn't) ──
+
+    def _crash_window_job(self, job_id, created_iso, next_run_iso, schedule_dict):
+        """Build a minimal job dict simulating advance_next_run crash window."""
+        return {
+            "id": job_id,
+            "name": job_id,
+            "prompt": "...",
+            "schedule": schedule_dict,
+            "schedule_display": schedule_dict.get("display", ""),
+            "repeat": {"times": None, "completed": 0},
+            "enabled": True,
+            "state": "scheduled",
+            "paused_at": None,
+            "paused_reason": None,
+            "created_at": created_iso,
+            "next_run_at": next_run_iso,
+            "last_run_at": None,
+            "last_status": None,
+            "last_error": None,
+            "deliver": "local",
+            "origin": None,
+        }
+
+    def test_crash_window_interval_job_resets_next_run_at_on_startup(
+        self, tmp_cron_dir, monkeypatch
+    ):
+        """recover_crash_window_jobs() resets next_run_at to now for an interval
+        job whose advance_next_run crashed before mark_job_run ran.
+
+        Scenario: job created at 09:00, interval 60 min → first_run_expected 10:00.
+        advance_next_run wrote next_run_at = 23:00 before the crash.
+        At startup (10:30), recover_crash_window_jobs() resets next_run_at to
+        now so the very first tick fires the job.
+        """
+        from datetime import timezone
+
+        now = datetime(2026, 6, 22, 10, 30, 0, tzinfo=timezone.utc)
+        monkeypatch.setattr("cron.jobs._hermes_now", lambda: now)
+
+        save_jobs([self._crash_window_job(
+            job_id="crash-interval",
+            created_iso="2026-06-22T09:00:00+00:00",
+            next_run_iso="2026-06-22T23:00:00+00:00",   # far future, > grace
+            schedule_dict={"kind": "interval", "minutes": 60, "display": "every 60m"},
+        )])
+
+        recovered = recover_crash_window_jobs()
+        assert recovered == 1, "expected exactly 1 job to be reset"
+        # next_run_at must now be <= now so the first tick fires it
+        nr = get_job("crash-interval")["next_run_at"]
+        from cron.jobs import _ensure_aware
+        assert _ensure_aware(datetime.fromisoformat(nr)) <= now, (
+            "recover_crash_window_jobs did not reset next_run_at to now"
+        )
+
+    def test_crash_window_does_not_reset_when_first_run_still_future(
+        self, tmp_cron_dir, monkeypatch
+    ):
+        """recover_crash_window_jobs() leaves job untouched when first_run_expected
+        hasn't arrived yet — this is a legitimately new job, not a crash victim.
+
+        Scenario: job created at 09:00, interval 60 min → first_run_expected 10:00.
+        advance_next_run wrote next_run_at = 23:00 but it's only 09:45 now.
+        """
+        from datetime import timezone
+
+        now = datetime(2026, 6, 22, 9, 45, 0, tzinfo=timezone.utc)
+        monkeypatch.setattr("cron.jobs._hermes_now", lambda: now)
+
+        save_jobs([self._crash_window_job(
+            job_id="crash-not-yet",
+            created_iso="2026-06-22T09:00:00+00:00",
+            next_run_iso="2026-06-22T23:00:00+00:00",
+            schedule_dict={"kind": "interval", "minutes": 60, "display": "every 60m"},
+        )])
+
+        recovered = recover_crash_window_jobs()
+        assert recovered == 0, (
+            "recover_crash_window_jobs reset a job whose first_run_expected is still in the future"
+        )
+
+    def test_crash_window_does_not_reset_when_job_already_ran(
+        self, tmp_cron_dir, monkeypatch
+    ):
+        """recover_crash_window_jobs() ignores jobs where last_run_at is set —
+        those ran successfully before; next_run_at is legitimately in the future.
+        """
+        from datetime import timezone
+
+        now = datetime(2026, 6, 22, 10, 30, 0, tzinfo=timezone.utc)
+        monkeypatch.setattr("cron.jobs._hermes_now", lambda: now)
+
+        job = self._crash_window_job(
+            job_id="crash-already-ran",
+            created_iso="2026-06-22T09:00:00+00:00",
+            next_run_iso="2026-06-22T23:00:00+00:00",
+            schedule_dict={"kind": "interval", "minutes": 60, "display": "every 60m"},
+        )
+        job["last_run_at"] = "2026-06-22T10:00:00+00:00"
+        job["last_status"] = "ok"
+        save_jobs([job])
+
+        recovered = recover_crash_window_jobs()
+        assert recovered == 0, (
+            "recover_crash_window_jobs reset a job that already ran (last_run_at is set)"
+        )
+
+    def test_crash_window_recovery_resets_multiple_victims(
+        self, tmp_cron_dir, monkeypatch
+    ):
+        """recover_crash_window_jobs() resets all qualifying jobs in a single pass,
+        matching the 11-job scenario from issue #51038.
+        """
+        from datetime import timezone
+
+        now = datetime(2026, 6, 22, 15, 45, 0, tzinfo=timezone.utc)
+        monkeypatch.setattr("cron.jobs._hermes_now", lambda: now)
+
+        victims = [
+            self._crash_window_job(
+                job_id=f"crash-{i}",
+                created_iso="2026-06-22T09:00:00+00:00",
+                next_run_iso="2026-06-23T09:00:00+00:00",   # tomorrow
+                schedule_dict={"kind": "interval", "minutes": 60, "display": "every 60m"},
+            )
+            for i in range(3)
+        ]
+        # One legitimate job that ran before — must NOT be reset
+        ran_before = self._crash_window_job(
+            job_id="ran-before",
+            created_iso="2026-06-22T09:00:00+00:00",
+            next_run_iso="2026-06-23T09:00:00+00:00",
+            schedule_dict={"kind": "interval", "minutes": 60, "display": "every 60m"},
+        )
+        ran_before["last_run_at"] = "2026-06-22T10:00:00+00:00"
+        save_jobs(victims + [ran_before])
+
+        recovered = recover_crash_window_jobs()
+        assert recovered == 3, f"expected 3 resets, got {recovered}"
+        assert get_job("ran-before")["next_run_at"] == "2026-06-23T09:00:00+00:00", (
+            "job that already ran was incorrectly reset"
+        )
 
 
 class TestEnabledToolsets:
