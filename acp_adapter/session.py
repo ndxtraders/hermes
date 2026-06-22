@@ -181,6 +181,7 @@ class SessionState:
     runtime_lock: Any = field(default_factory=Lock)
     current_prompt_text: str = ""
     interrupted_prompt_text: str = ""
+    resumed_from_storage: bool = False
 
 
 class SessionManager:
@@ -396,6 +397,17 @@ class SessionManager:
         if state is not None:
             self._persist(state)
 
+    def load_persisted_history(self, session_id: str) -> List[Dict[str, Any]]:
+        """Return the durable raw transcript for an ACP session."""
+        db = self._get_db()
+        if db is None:
+            return []
+        try:
+            return db.get_messages_as_conversation(session_id)
+        except Exception:
+            logger.warning("Failed to load persisted ACP history for %s", session_id, exc_info=True)
+            return []
+
     # ---- persistence via SessionDB ------------------------------------------
 
     def _get_db(self):
@@ -535,6 +547,7 @@ class SessionManager:
             model=model or getattr(agent, "model", "") or "",
             history=history,
             cancel_event=threading.Event(),
+            resumed_from_storage=True,
         )
         with self._lock:
             self._sessions[session_id] = state

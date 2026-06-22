@@ -6605,8 +6605,9 @@ def _run_prompt_submit(rid, sid: str, session: dict, text: Any) -> None:
                     payload["rendered"] = r
                 _emit("message.delta", sid, payload)
 
+            from agent.resume_history import model_history_for_resumed_session
             run_kwargs = {
-                "conversation_history": list(history),
+                "conversation_history": model_history_for_resumed_session(history),
                 "stream_callback": _stream,
             }
             try:
