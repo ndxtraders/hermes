@@ -311,6 +311,7 @@ class _MatrixApprovalPrompt:
         resolved: bool = False,
         requester_user_id: str | None = None,
         expires_at: float | None = None,
+        allow_permanent: bool = True,
     ):
         self.session_key = session_key
         self.chat_id = chat_id
@@ -318,6 +319,7 @@ class _MatrixApprovalPrompt:
         self.resolved = resolved
         self.requester_user_id = requester_user_id
         self.expires_at = expires_at
+        self.allow_permanent = allow_permanent
         self.bot_reaction_events: dict[str, str] = {}  # emoji -> event_id
 
 
@@ -1908,6 +1910,7 @@ class MatrixAdapter(BasePlatformAdapter):
         command: str,
         session_key: str,
         description: str = "dangerous command",
+        allow_permanent: bool = True,
         metadata: Optional[dict] = None,
     ) -> SendResult:
         """Send a reaction-based exec approval prompt for Matrix."""
@@ -1916,12 +1919,17 @@ class MatrixAdapter(BasePlatformAdapter):
 
         requester_user_id = str((metadata or {}).get("requester_user_id") or "") or None
         cmd_preview = command[:2000] + "..." if len(command) > 2000 else command
+        scope_text = (
+            "Reply `!approve` to execute, `!approve session` to approve this pattern for the session, "
+            "`!approve always` to approve permanently, or `!deny` to cancel."
+            if allow_permanent
+            else "Reply `!approve` to execute, `!approve session` to approve this pattern for the session, or `!deny` to cancel."
+        )
         text = (
             "⚠️ **Dangerous command requires approval**\n"
             f"```\n{cmd_preview}\n```\n"
             f"Reason: {description}\n\n"
-            "Reply `!approve` to execute, `!approve session` to approve this pattern for the session, "
-            "`!approve always` to approve permanently, or `!deny` to cancel.\n\n"
+            f"{scope_text}\n\n"
             "You can also click the reaction to approve:\n"
             "✅ = approve\n"
             "❎ = deny"
@@ -1937,6 +1945,7 @@ class MatrixAdapter(BasePlatformAdapter):
             message_id=result.message_id,
             requester_user_id=requester_user_id,
             expires_at=time.monotonic() + max(self._approval_timeout_seconds, 0),
+            allow_permanent=allow_permanent,
         )
         old_event = self._approval_prompt_by_session.get(session_key)
         if old_event:
@@ -1944,7 +1953,8 @@ class MatrixAdapter(BasePlatformAdapter):
         self._approval_prompts_by_event[result.message_id] = prompt
         self._approval_prompt_by_session[session_key] = result.message_id
 
-        for emoji in ("✅", "♾️", "❌"):
+        approval_reactions = ("✅", "♾️", "❌") if allow_permanent else ("✅", "❌")
+        for emoji in approval_reactions:
             try:
                 reaction_result = await self._send_reaction(chat_id, result.message_id, emoji)
                 # Save the bot's reaction event_id for later cleanup
@@ -3076,6 +3086,13 @@ class MatrixAdapter(BasePlatformAdapter):
                         room_id,
                         reacts_to,
                         "That reaction is not valid for this approval prompt.",
+                    )
+                    return
+                if choice == "always" and not prompt.allow_permanent:
+                    await self._send_invalid_reaction_feedback(
+                        room_id,
+                        reacts_to,
+                        "Permanent approval is not available for this prompt.",
                     )
                     return
                 try:
