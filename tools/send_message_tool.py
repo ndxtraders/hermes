@@ -312,6 +312,13 @@ def _handle_send(args):
 
     parts = target.split(":", 1)
     platform_name = parts[0].strip().lower()
+
+    # Card sending is only supported for Feishu
+    if card is not None and platform_name != "feishu":
+        return tool_error(
+            f"Card sending is only supported for feishu targets, not '{platform_name}'. "
+            f"Remove the 'card' parameter or use a feishu target."
+        )
     target_ref = parts[1].strip() if len(parts) > 1 else None
     chat_id = None
     thread_id = None
@@ -1800,7 +1807,13 @@ async def _send_dingtalk_openapi(chat_id: str, message: str, media_files: list) 
                 with open(compressed_path, "rb") as f:
                     img_bytes = f.read()
                 b64 = base64.b64encode(img_bytes).decode("ascii")
-                mime = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif", "webp": "image/webp"}.get(ext, "image/png")
+                mime = {
+                    ".png": "image/png",
+                    ".jpg": "image/jpeg",
+                    ".jpeg": "image/jpeg",
+                    ".gif": "image/gif",
+                    ".webp": "image/webp",
+                }.get(ext, "application/octet-stream")
                 data_uri = f"data:{mime};base64,{b64}"
                 markdown_text += f"\n![image]({data_uri})"
             except Exception as e:

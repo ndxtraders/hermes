@@ -2057,7 +2057,13 @@ class FeishuAdapter(BasePlatformAdapter):
                 table_text = table_match.group(1).strip()
                 after = content[table_match.end():].strip()
 
-                card = _markdown_table_to_card("表格", table_text)
+                # Derive a title from surrounding context
+                _title = "📊 表格"
+                if before:
+                    _first_line = before.split("\n")[0].strip().lstrip("#").strip()
+                    if _first_line and len(_first_line) <= 40:
+                        _title = _first_line
+                card = _markdown_table_to_card(_title, table_text)
                 if card:
                     card_result = await self.send_interactive_card(
                         chat_id=chat_id,
