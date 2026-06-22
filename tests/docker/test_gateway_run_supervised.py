@@ -46,6 +46,40 @@ def _svstat_wants_up(container: str, slot: str = "gateway-default") -> bool:
     return "want up" in state
 
 
+def _contains_gateway_banner(text: str) -> bool:
+    return "⚕" in text or "Hermes Gateway Starting" in text
+
+
+def _read_gateway_banner_outputs(container: str) -> tuple[str, str]:
+    logs = subprocess.run(
+        ["docker", "logs", container],
+        capture_output=True, text=True, timeout=10,
+    )
+    combined_logs = logs.stdout + logs.stderr
+    file_contents = _sh(
+        container, "cat /opt/data/logs/gateways/default/current 2>/dev/null || true",
+    ).stdout
+    return combined_logs, file_contents
+
+
+def _wait_for_gateway_banner_outputs(
+    container: str,
+    *,
+    deadline_s: float = 45.0,
+    interval_s: float = 1.0,
+) -> tuple[str, str]:
+    deadline = time.monotonic() + deadline_s
+    while True:
+        combined_logs, file_contents = _read_gateway_banner_outputs(container)
+        if _contains_gateway_banner(combined_logs) and _contains_gateway_banner(
+            file_contents
+        ):
+            return combined_logs, file_contents
+        if time.monotonic() >= deadline:
+            return combined_logs, file_contents
+        time.sleep(interval_s)
+
+
 def test_gateway_run_redirects_to_supervised(
     built_image: str, container_name: str,
 ) -> None:
@@ -359,37 +393,28 @@ def test_supervised_gateway_stdout_reaches_docker_logs(
          "gateway", "run"],
         check=True, capture_output=True, timeout=30,
     )
-    # Banner is printed during gateway startup — give it time to
-    # initialize past the imports + config-load phase.
-    time.sleep(8)
-
-    logs = subprocess.run(
-        ["docker", "logs", container_name],
-        capture_output=True, text=True, timeout=10,
-    )
-    combined = logs.stdout + logs.stderr
+    # Banner timing depends on how quickly the supervised gateway clears
+    # imports + config-load under CI load. Wait for the actual signal instead
+    # of assuming a fixed sleep is always enough.
+    combined, file_contents = _wait_for_gateway_banner_outputs(container_name)
 
     # The banner ⚕ symbol is the load-bearing assertion — it's unique
     # to gateway startup stdout output and won't appear in stderr
     # (Python logging) or s6 boot messages.
-    assert "⚕" in combined or "Hermes Gateway Starting" in combined, (
+    assert _contains_gateway_banner(combined), (
         "Supervised gateway's stdout banner did not reach docker logs. "
         "This means the `1` action directive in _render_log_run isn't "
         "forwarding stdout to /init. "
         f"docker logs (last 2000 chars):\n{combined[-2000:]}\n"
-        f"file contents:\n{_sh(container_name, 'cat /opt/data/logs/gateways/default/current').stdout}"
+        f"file contents:\n{file_contents}"
     )
 
     # Cross-check: the same banner must also be in the rotated log
     # file (we kept the file destination, just added stdout). The
     # file version has s6-log's ISO 8601 timestamp prefix; the
     # docker logs version is raw.
-    file_contents = _sh(
-        container_name, "cat /opt/data/logs/gateways/default/current",
-    ).stdout
-    assert "⚕" in file_contents or "Hermes Gateway Starting" in file_contents, (
+    assert _contains_gateway_banner(file_contents), (
         "Banner also missing from rotated log file — the file "
         "destination may have been dropped by the new s6-log script. "
         f"File contents:\n{file_contents}"
     )
-
