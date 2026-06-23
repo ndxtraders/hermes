@@ -1,6 +1,7 @@
 import {
   useEffect,
   useLayoutEffect,
+  useMemo,
   useState,
   useCallback,
   useRef,
@@ -46,6 +47,7 @@ import { Button } from "@nous-research/ui/ui/components/button";
 import { Checkbox } from "@nous-research/ui/ui/components/checkbox";
 import { ListItem } from "@nous-research/ui/ui/components/list-item";
 import { Segmented } from "@nous-research/ui/ui/components/segmented";
+import { Select, SelectOption } from "@nous-research/ui/ui/components/select";
 import { Spinner } from "@nous-research/ui/ui/components/spinner";
 import { Badge } from "@nous-research/ui/ui/components/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@nous-research/ui/ui/components/card";
@@ -70,12 +72,36 @@ import { isDashboardEmbeddedChatEnabled } from "@/lib/dashboard-flags";
 const SOURCE_CONFIG: Record<string, { icon: typeof Terminal; color: string }> =
   {
     cli: { icon: Terminal, color: "text-primary" },
+    tui: { icon: Terminal, color: "text-primary" },
     telegram: { icon: MessageCircle, color: "text-[oklch(0.65_0.15_250)]" },
     discord: { icon: Hash, color: "text-[oklch(0.65_0.15_280)]" },
     slack: { icon: MessageSquare, color: "text-[oklch(0.7_0.15_155)]" },
     whatsapp: { icon: Globe, color: "text-success" },
     cron: { icon: Clock, color: "text-warning" },
+    tool: { icon: Play, color: "text-warning" },
+    api_server: { icon: Globe, color: "text-muted-foreground" },
+    acp: { icon: Database, color: "text-muted-foreground" },
   };
+
+const AUTOMATION_SESSION_SOURCES = ["cron", "tool", "api_server", "acp"];
+const ANY_SOURCE_VALUE = "__any__";
+
+type SessionFilterCategory = "chats" | "automation" | "all";
+
+function sourceLabel(source: string): string {
+  switch (source) {
+    case "api_server":
+      return "API server";
+    case "acp":
+      return "ACP";
+    case "cli":
+      return "CLI";
+    case "tui":
+      return "TUI";
+    default:
+      return source;
+  }
+}
 
 /** Render an FTS5 snippet with highlighted matches.
  *  The backend wraps matches in >>> and <<< delimiters. */
@@ -406,8 +432,9 @@ function SessionRow({
     }
   }, [isExpanded, session.id, messages, loading]);
 
+  const sourceKey = session.source?.split(":")[0];
   const sourceInfo = (session.source
-    ? SOURCE_CONFIG[session.source]
+    ? SOURCE_CONFIG[session.source] ?? (sourceKey ? SOURCE_CONFIG[sourceKey] : null)
     : null) ?? { icon: Globe, color: "text-muted-foreground" };
   const SourceIcon = sourceInfo.icon;
   const hasTitle = session.title && session.title !== "Untitled";
@@ -430,7 +457,8 @@ function SessionRow({
   const actionButtons = (
     <>
       <Badge tone="outline" className="text-xs">
-        {session.source ?? "local"}
+        <SourceIcon className={`mr-1 h-3 w-3 ${sourceInfo.color}`} />
+        {session.source ? sourceLabel(session.source) : "local"}
       </Badge>
 
       {resumeInChatEnabled && (
@@ -729,6 +757,9 @@ export default function SessionsPage() {
   const [status, setStatus] = useState<StatusResponse | null>(null);
   const [overviewSessions, setOverviewSessions] = useState<SessionInfo[]>([]);
   const [view, setView] = useState<SessionsView>("overview");
+  const [sessionCategory, setSessionCategory] =
+    useState<SessionFilterCategory>("chats");
+  const [sourceFilter, setSourceFilter] = useState(ANY_SOURCE_VALUE);
   // Count of empty (no-message, ended, non-archived) sessions across the
   // entire DB, populated by /api/sessions/empty/count. Used to:
   //   • hide the "Delete empty" button when there's nothing to clean up
@@ -762,6 +793,33 @@ export default function SessionsPage() {
   const { setAfterTitle, setEnd } = usePageHeader();
   const { activeAction, actionStatus, dismissLog } = useSystemActions();
   const resumeInChatEnabled = isDashboardEmbeddedChatEnabled();
+
+  const sessionQueryOptions = useMemo(() => {
+    if (sourceFilter !== ANY_SOURCE_VALUE) {
+      return { source: sourceFilter };
+    }
+    if (sessionCategory === "chats") {
+      return { excludeSources: AUTOMATION_SESSION_SOURCES };
+    }
+    if (sessionCategory === "automation") {
+      return { sources: AUTOMATION_SESSION_SOURCES };
+    }
+    return {};
+  }, [sessionCategory, sourceFilter]);
+
+  const sourceOptions = useMemo(() => {
+    const entries = Object.entries(stats?.by_source ?? {}).sort(
+      ([aSource, aCount], [bSource, bCount]) =>
+        bCount - aCount || sourceLabel(aSource).localeCompare(sourceLabel(bSource)),
+    );
+    if (
+      sourceFilter !== ANY_SOURCE_VALUE &&
+      !entries.some(([source]) => source === sourceFilter)
+    ) {
+      entries.unshift([sourceFilter, 0]);
+    }
+    return entries;
+  }, [sourceFilter, stats]);
 
   const refreshEmptyCount = useCallback(() => {
     api
@@ -813,7 +871,7 @@ export default function SessionsPage() {
     // scroll position.
     if (!silent) setLoading(true);
     api
-      .getSessions(PAGE_SIZE, p * PAGE_SIZE)
+      .getSessions(PAGE_SIZE, p * PAGE_SIZE, sessionQueryOptions)
       .then((resp) => {
         setSessions(resp.sessions);
         setTotal(resp.total);
@@ -822,7 +880,7 @@ export default function SessionsPage() {
       .finally(() => {
         if (!silent) setLoading(false);
       });
-  }, []);
+  }, [sessionQueryOptions]);
 
   const loadStats = useCallback(() => {
     api
@@ -856,7 +914,7 @@ export default function SessionsPage() {
         .then(setStatus)
         .catch(() => {});
       api
-        .getSessions(50)
+        .getSessions(50, 0, sessionQueryOptions)
         .then((r) => {
           setOverviewSessions(r.sessions);
           // The dashboard server and a terminal CLI are separate
@@ -877,7 +935,7 @@ export default function SessionsPage() {
     loadOverview();
     const id = setInterval(loadOverview, 5000);
     return () => clearInterval(id);
-  }, [loadSessions]);
+  }, [loadSessions, sessionQueryOptions]);
 
   useEffect(() => {
     const el = logScrollRef.current;
@@ -914,6 +972,26 @@ export default function SessionsPage() {
     [clearSelection],
   );
 
+  const updateSessionCategory = useCallback(
+    (value: string) => {
+      setSessionCategory(value as SessionFilterCategory);
+      setPage(0);
+      setExpandedId(null);
+      clearSelection();
+    },
+    [clearSelection],
+  );
+
+  const updateSourceFilter = useCallback(
+    (value: string) => {
+      setSourceFilter(value);
+      setPage(0);
+      setExpandedId(null);
+      clearSelection();
+    },
+    [clearSelection],
+  );
+
   // Debounced FTS search
   useEffect(() => {
     if (debounceRef.current) clearTimeout(debounceRef.current);
@@ -925,9 +1003,10 @@ export default function SessionsPage() {
     }
 
     setSearching(true);
+    setSearchResults(null);
     debounceRef.current = setTimeout(() => {
       api
-        .searchSessions(search.trim())
+        .searchSessions(search.trim(), sessionQueryOptions)
         .then((resp) => setSearchResults(resp.results))
         .catch(() => setSearchResults(null))
         .finally(() => setSearching(false));
@@ -936,7 +1015,7 @@ export default function SessionsPage() {
     return () => {
       if (debounceRef.current) clearTimeout(debounceRef.current);
     };
-  }, [search]);
+  }, [search, sessionQueryOptions]);
 
   const sessionDelete = useConfirmDelete({
     onDelete: useCallback(
@@ -1188,14 +1267,11 @@ export default function SessionsPage() {
   if (searchResults) {
     for (const r of searchResults) {
       snippetMap.set(r.session_id, r.snippet);
+      snippetMap.set(r.id, r.snippet);
     }
   }
 
-  // When searching, filter sessions to those with FTS matches;
-  // when not searching, show all sessions
-  const filtered = searchResults
-    ? sessions.filter((s) => snippetMap.has(s.id))
-    : sessions;
+  const filtered = searchResults ?? sessions;
 
   const platformEntries = status
     ? Object.entries(status.gateway_platforms ?? {})
@@ -1208,7 +1284,7 @@ export default function SessionsPage() {
   const showOverviewTab =
     platformEntries.length > 0 || recentSessions.length > 0;
   const showList = view === "list" || isSearching || !showOverviewTab;
-  const showPagination = showList && !searchResults && total > PAGE_SIZE;
+  const showPagination = showList && !isSearching && total > PAGE_SIZE;
 
   useEffect(() => {
     if (isSearching) setView("list");
@@ -1471,6 +1547,35 @@ export default function SessionsPage() {
       {(showOverviewTab && !isSearching) || showList ? (
         <div className="flex w-full min-w-0 flex-wrap items-center gap-2 sm:gap-3">
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2 sm:gap-3">
+            <Segmented
+              className="w-fit shrink-0"
+              size="md"
+              value={sessionCategory}
+              onChange={updateSessionCategory}
+              options={[
+                { value: "chats", label: t.sessions.filterChats },
+                { value: "automation", label: t.sessions.filterAutomation },
+                { value: "all", label: t.sessions.filterAll },
+              ]}
+            />
+
+            <Select
+              aria-label={t.sessions.sourceFilter}
+              className="h-8 min-w-[9.5rem] shrink-0 text-xs"
+              value={sourceFilter}
+              onValueChange={updateSourceFilter}
+            >
+              <SelectOption value={ANY_SOURCE_VALUE}>
+                {t.sessions.anySource}
+              </SelectOption>
+              {sourceOptions.map(([source, count]) => (
+                <SelectOption key={source} value={source}>
+                  {sourceLabel(source)}
+                  {count > 0 ? ` (${count})` : ""}
+                </SelectOption>
+              ))}
+            </Select>
+
             {showOverviewTab && !isSearching && (
               <Segmented
                 className="w-fit shrink-0"
@@ -1611,9 +1716,13 @@ export default function SessionsPage() {
           <div className="flex flex-col items-center justify-center py-16 text-muted-foreground">
             <Clock className="h-8 w-8 mb-3 opacity-40" />
             <p className="text-sm font-medium">
-              {search ? t.sessions.noMatch : t.sessions.noSessions}
+              {search
+                ? t.sessions.noMatch
+                : sourceFilter !== ANY_SOURCE_VALUE || sessionCategory !== "chats"
+                  ? t.sessions.noSessionsInFilter
+                  : t.sessions.noSessions}
             </p>
-            {!search && (
+            {!search && sessionCategory === "chats" && sourceFilter === ANY_SOURCE_VALUE && (
               <p className="text-xs mt-1 text-text-tertiary">
                 {t.sessions.startConversation}
               </p>
@@ -1701,7 +1810,7 @@ export default function SessionsPage() {
                       className="shrink-0 self-start text-xs sm:self-center"
                     >
                       <Database className="mr-1 h-3 w-3" />
-                      {s.source ?? "local"}
+                      {s.source ? sourceLabel(s.source) : "local"}
                     </Badge>
                   </div>
                 ))}
