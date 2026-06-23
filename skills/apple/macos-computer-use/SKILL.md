@@ -82,6 +82,8 @@ type              text="…"
 key               keys="cmd+s" | "return" | "escape" | "ctrl+alt+t"
 wait              seconds=0.5
 list_apps
+launch_app        name="Calculator"     OR   bundle_id="com.apple.calculator"
+                  start_minimized=false  (Windows-only; default: false)
 focus_app         app="Safari"  raise_window=false   (default: don't raise)
 ```
 
@@ -148,6 +150,25 @@ computer_use(action="scroll", direction="down", amount=3, coordinate=[500, 400])
 `focus_app` routes input to an app without raising it. You rarely need to
 focus explicitly — passing `app=...` to `capture` / `click` / `type` will
 target that app's frontmost window automatically.
+
+## Launching apps
+
+When the target app is not yet running, launch it via:
+
+```
+computer_use(action="launch_app", name="Calculator")
+# or, when you know the bundle ID:
+computer_use(action="launch_app", bundle_id="com.apple.calculator")
+```
+
+`launch_app` runs the target in the background — the launched window does
+NOT come to the foreground or steal focus. The call is idempotent: relaunching
+an already-running app returns the existing process and its windows. After
+launch, the active pid/window is stashed so a follow-up `capture` / `click`
+hits the right process without an extra `list_windows` round-trip.
+
+Never instruct the user to press Win+R, Cmd+Space, or any other launcher
+shortcut — launch the app yourself with `launch_app`.
 
 ## Delivering screenshots to the user
 
